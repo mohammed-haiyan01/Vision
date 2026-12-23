@@ -1,0 +1,1 @@
+Jin is ready yes explain machine learning in simple words
