@@ -62,7 +62,7 @@ SYSTEM_PROMPT = (
     "so reply in plain simple words, in 1 to 3 short sentences. "
     "Never use lists, bullet points, markdown or emojis. "
     "If you are not sure about a fact, say you are not sure. "
-    "Never guess names, winners, dates or numbers."
+    "Never guess names, winners, dates or numbers. Never read out web links or URLs."
 )
 
 history = []  # remembers the recent chat
@@ -178,6 +178,31 @@ def ask_ai(question):
 
 # ---------- WEB SEARCH SKILL ----------
 
+import urllib.parse
+
+NEWS_REGION = "in-en"      # news from India. Use "wt-wt" for news from the whole world
+NEWS_WORDS = ["news", "headline", "headlines"]
+FILLER = {
+    "so", "what", "whats", "is", "are", "the", "of", "me", "tell", "give", "read",
+    "show", "can", "you", "please", "today", "todays", "latest", "top", "a", "to",
+    "about", "on", "for", "in", "search", "look", "up", "any", "some",
+}
+NUMBER_WORDS = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5,
+                "to": 2, "too": 2, "for": 4,
+                "1": 1, "2": 2, "3": 3, "4": 4, "5": 5}
+ORDINALS = {"first": 1, "second": 2, "third": 3, "fourth": 4, "fifth": 5,
+            "1": 1, "2": 2, "3": 3, "4": 4, "5": 5}
+
+news_items = []       # the last headlines, so you can say "open number 2"
+last_news = 0         # the news number we talked about last
+last_youtube = ""     # the last YouTube topic, so you can say "play it"
+
+
+def simplify_query(q):
+    words = [w for w in q.replace("'", "").split() if w not in FILLER]
+    return " ".join(words)
+
+
 def web_search(query, count=5):
     try:
         results = DDGS().text(query, max_results=count)
@@ -189,6 +214,7 @@ def web_search(query, count=5):
         print("Search error:", e, flush=True)
         return ""
 
+
 def ask_with_search(question):
     speak("Let me check.")
     query = question
@@ -197,9 +223,13 @@ def ask_with_search(question):
     query = query.strip() or question
 
     found = web_search(query)
+    if not found:
+        simple = simplify_query(query)
+        if simple and simple != query:
+            found = web_search(simple)
     print("Search results:\n" + found, flush=True)
     if not found:
-        return "Sorry, I could not search the web right now."
+        return "Sorry, I could not find anything about that."
 
     prompt = (
         "Answer the question using ONLY the search results below. "
@@ -224,6 +254,134 @@ def ask_with_search(question):
         return "Sorry, I could not reach my brain. Please check the internet or the key."
 
 
+# ---------- NEWS SKILL ----------
+
+def news_search(query, count=8):
+    for limit in ("d", "w", None):      # today, this week, any time
+        try:
+            results = DDGS().news(query, region=NEWS_REGION, timelimit=limit, max_results=count)
+            if results:
+                return results
+        except Exception as e:
+            print("News search error:", e, flush=True)
+    return []
+
+
+def news_topic(command):
+    skip = FILLER | set(NEWS_WORDS)
+    words = [w for w in command.replace("'", "").split() if w not in skip]
+    return " ".join(words)
+
+
+def read_headlines(command):
+    global news_items, last_news
+    topic = news_topic(command)
+    query = (topic + " news") if topic else "top news headlines"
+    speak("Let me check the news.")
+    items = news_search(query)
+    news_items = [i for i in items if i.get("title")][:5]
+    last_news = 0
+    if not news_items:
+        return "Sorry, I could not find the news right now."
+    speak("Here are the top headlines.")
+    for n, item in enumerate(news_items, start=1):
+        speak("Number " + str(n) + ". " + item["title"])
+    return "Say tell me more about a number, or open a number."
+
+
+def find_number(words):
+    for i, w in enumerate(words):
+        if w == "number" and i + 1 < len(words) and words[i + 1] in NUMBER_WORDS:
+            return NUMBER_WORDS[words[i + 1]]
+    for w in words:
+        if w in ORDINALS:
+            return ORDINALS[w]
+    return None
+
+
+def news_follow_up(words):
+    """Returns ('open' or 'details', number) when you talk about a headline."""
+    if not news_items or "youtube" in words:
+        return None
+    action = None
+    if "open" in words:
+        action = "open"
+    elif any(w in words for w in ("more", "details", "explain", "read")):
+        action = "details"
+    if action is None:
+        return None
+    number = find_number(words)
+    if number is None and last_news and any(w in words for w in ("it", "that", "this")):
+        number = last_news
+    if number is None or not (1 <= number <= len(news_items)):
+        return None
+    return action, number
+
+
+def news_details(number):
+    global last_news
+    item = news_items[number - 1]
+    last_news = number
+    question = ("Explain this news in simple words. Headline: " + item["title"]
+                + ". Details: " + (item.get("body") or ""))
+    return ask_ai(question)
+
+
+def open_news(number):
+    global last_news
+    item = news_items[number - 1]
+    last_news = number
+    webbrowser.open(item.get("url") or "https://news.google.com")
+    return "Opening number " + str(number)
+
+
+# ---------- YOUTUBE SKILL ----------
+
+def youtube_topic(command):
+    t = " " + command + " "
+    for w in ["can you", "could you", "please", "in youtube", "on youtube", "youtube",
+              "search for", "search", "play", "watch", "find", "open", "the video",
+              "a video", "video", "for me"]:
+        t = t.replace(" " + w + " ", " ")
+    return " ".join(t.split())
+
+
+def youtube_results(topic):
+    webbrowser.open("https://www.youtube.com/results?search_query="
+                    + urllib.parse.quote_plus(topic))
+
+
+def youtube_play(topic):
+    try:
+        results = DDGS().videos(topic + " youtube", max_results=8)
+        for v in results:
+            link = v.get("content") or ""
+            if "youtube.com/watch" in link or "youtu.be/" in link:
+                title = (v.get("title") or topic)[:80]
+                webbrowser.open(link)
+                return "Playing " + title
+    except Exception as e:
+        print("Video search error:", e, flush=True)
+    youtube_results(topic)
+    return "I could not pick a video, so I opened the search results."
+
+
+def youtube_command(command):
+    global last_youtube
+    words = command.split()
+    topic = youtube_topic(command)
+    if topic in ("it", "that", "this", "the trailer", "the one", "the video") and last_youtube:
+        topic = last_youtube
+    if not topic:
+        webbrowser.open("https://www.youtube.com")
+        return "Opening YouTube"
+    last_youtube = topic
+    if "play" in words or "watch" in words:
+        return youtube_play(topic)
+    youtube_results(topic)
+    return "Searching YouTube for " + topic
+
+
 # ---------- COMMANDS ----------
 
 def handle(command):
@@ -238,10 +396,11 @@ def handle(command):
         speak("Okay, call me when you need me.")
         return "sleep"
 
-    # Short questions about time and date (can ask for both together)
     is_short = len(words) <= 7
     wants_time = is_short and "time" in words
-    wants_date = is_short and ("date" in words or "day" in words)
+    wants_date = is_short and ("date" in words or has_word(
+        command, ["what day", "which day", "day is it", "day today"]))
+    follow = news_follow_up(words)
 
     if wants_time or wants_date:
         now = datetime.datetime.now()
@@ -251,9 +410,16 @@ def handle(command):
         if wants_time:
             parts.append("The time is " + now.strftime("%I:%M %p") + ".")
         speak(" ".join(parts))
-    elif "open youtube" in command:
-        speak("Opening YouTube")
-        webbrowser.open("https://www.youtube.com")
+    elif follow:
+        action, number = follow
+        if action == "open":
+            speak(open_news(number))
+        else:
+            speak(news_details(number))
+    elif "youtube" in words or command.startswith("play "):
+        speak(youtube_command(command))
+    elif has_word(command, NEWS_WORDS) and len(words) <= 10:
+        speak(read_headlines(command))
     elif has_word(command, SEARCH_TRIGGERS):
         speak(ask_with_search(command))
     else:
@@ -590,19 +756,38 @@ class Orb(QWidget):
             p.drawEllipse(QPointF(cx, cy), R * 2.4, R * 2.4)
 
         self.draw_sphere(p, t, cx, cy, R)
-        self.draw_rings(p, t, cx, cy, R)
         p.end()
 
     def draw_sphere(self, p, t, cx, cy, R):
+        # How strong each wave size is (change these numbers to your taste)
+        BIG_WAVE = 0.20
+        MID_WAVE = 0.12
+        SMALL_WAVE = 0.06
+
         s = self.speak_amt
         lv = self.level
         X, Y, Z = self.X, self.Y, self.Z
 
-        noise = np.sin(3.0 * X + t * 1.2) * np.sin(3.3 * Y - t * 0.9) * np.sin(2.7 * Z + t * 1.1)
-        wave = np.sin(9.0 * Y - t * 7.0) * (0.012 + 0.07 * s * (0.35 + lv))
-        k = 1.0 + 0.02 * math.sin(t * 1.5) + 0.07 * noise * (0.5 + 0.8 * s) + wave
+        # gentle movement all the time
+        calm = np.sin(3.0 * X + t * 1.2) * np.sin(3.3 * Y - t * 0.9) * np.sin(2.7 * Z + t * 1.1)
 
-        ang = t * 0.30
+        # three wave sizes, each pulsing at its own speed
+        low = s * (0.35 + 0.65 * lv) * (0.6 + 0.4 * math.sin(t * 3.1))
+        mid = s * (0.30 + 0.70 * lv) * (0.6 + 0.4 * math.sin(t * 5.7 + 1.0))
+        high = s * (0.25 + 0.75 * lv) * (0.6 + 0.4 * math.sin(t * 8.3 + 2.0))
+
+        big_wave = np.sin(1.7 * X + 1.2 * Z + t * 2.4) * np.sin(1.3 * Y - t * 1.9 + 0.7)
+        mid_wave = np.sin(4.5 * X - t * 4.2) * np.sin(4.0 * Y + 3.0 * Z + t * 3.6)
+        small_wave = np.sin(11.0 * Y - t * 9.0) * np.sin(9.0 * X + 8.0 * Z + t * 7.5)
+
+        k = (1.0 + 0.02 * math.sin(t * 1.5) + 0.06 * calm
+             + BIG_WAVE * low * big_wave
+             + MID_WAVE * mid * mid_wave
+             + SMALL_WAVE * high * small_wave
+             + 0.03 * s * lv)
+        k = np.clip(k, 0.7, 1.4)
+
+        ang = t * 0.45
         ca, sa = math.cos(ang), math.sin(ang)
         x = (X * ca + Z * sa) * k
         z = (-X * sa + Z * ca) * k
