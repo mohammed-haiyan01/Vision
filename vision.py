@@ -1032,6 +1032,193 @@ def media_control(command, words):
     return None
 
 
+# ---------- OPEN APPS, WEBSITES AND FOLDERS ----------
+
+import difflib
+import shutil
+import subprocess
+
+OPEN_VERBS = ("open", "launch", "start", "run")
+FILLER_WORDS = {"the", "my", "app", "application", "program", "software", "folder",
+                "please", "for", "me", "up", "a", "an", "to", "window", "windows"}
+
+APPS = {
+    "notepad": "notepad.exe",
+    "calculator": "calc.exe",
+    "paint": "mspaint.exe",
+    "command prompt": "cmd.exe",
+    "terminal": "wt.exe",
+    "powershell": "powershell.exe",
+    "task manager": "taskmgr.exe",
+    "file explorer": "explorer.exe",
+    "explorer": "explorer.exe",
+    "settings": "ms-settings:",
+    "control panel": "control.exe",
+    "snipping tool": "snippingtool.exe",
+    "camera": "microsoft.windows.camera:",
+    "photos": "ms-photos:",
+    "clock": "ms-clock:",
+    "store": "ms-windows-store:",
+    "microsoft store": "ms-windows-store:",
+    "edge": "msedge.exe",
+    "microsoft edge": "msedge.exe",
+    "chrome": "chrome.exe",
+    "google chrome": "chrome.exe",
+    "firefox": "firefox.exe",
+    "word": "winword.exe",
+    "microsoft word": "winword.exe",
+    "excel": "excel.exe",
+    "microsoft excel": "excel.exe",
+    "powerpoint": "powerpnt.exe",
+    "microsoft powerpoint": "powerpnt.exe",
+    "vs code": "code",
+    "visual studio code": "code",
+}
+
+SITES = {
+    "google": "https://www.google.com",
+    "gmail": "https://mail.google.com",
+    "github": "https://github.com",
+    "linkedin": "https://www.linkedin.com",
+    "whatsapp web": "https://web.whatsapp.com",
+    "google maps": "https://maps.google.com",
+    "maps": "https://maps.google.com",
+    "google drive": "https://drive.google.com",
+    "drive": "https://drive.google.com",
+    "wikipedia": "https://www.wikipedia.org",
+    "instagram": "https://www.instagram.com",
+    "claude": "https://claude.ai",
+}
+
+FOLDERS = {
+    "downloads": "shell:Downloads",
+    "documents": "shell:Personal",
+    "desktop": "shell:Desktop",
+    "pictures": "shell:My Pictures",
+    "music": "shell:My Music",
+    "videos": "shell:My Video",
+}
+
+APP_INDEX = {}      # app name -> how to open it, read from your Start Menu
+
+
+def squash(text):
+    return re.sub(r"[^a-z0-9]", "", text.lower())
+
+
+def load_apps():
+    """Reads the list of apps from your Start Menu (runs in the background)."""
+    roots = [
+        os.path.join(os.environ.get("ProgramData", ""), "Microsoft", "Windows", "Start Menu", "Programs"),
+        os.path.join(os.environ.get("APPDATA", ""), "Microsoft", "Windows", "Start Menu", "Programs"),
+    ]
+    skip = ("uninstall", "readme", "release notes", "license", "documentation", "website", "help")
+    for root in roots:
+        for folder, _dirs, files in os.walk(root):
+            for f in files:
+                if not f.lower().endswith(".lnk"):
+                    continue
+                name = f[:-4].lower()
+                if any(s in name for s in skip):
+                    continue
+                APP_INDEX[name] = os.path.join(folder, f)
+    try:
+        out = subprocess.run(
+            ["powershell", "-NoProfile", "-Command",
+             "[Console]::OutputEncoding=[Text.Encoding]::UTF8; Get-StartApps | ConvertTo-Json -Compress"],
+            capture_output=True, text=True, encoding="utf-8", timeout=30,
+            creationflags=0x08000000).stdout
+        data = json.loads(out)
+        if isinstance(data, dict):
+            data = [data]
+        for item in data:
+            name = (item.get("Name") or "").lower()
+            app_id = item.get("AppID") or ""
+            if name and app_id and name not in APP_INDEX:
+                APP_INDEX[name] = "shell:AppsFolder\\" + app_id
+    except Exception as e:
+        print("Store apps list problem:", e, flush=True)
+    print("Found", len(APP_INDEX), "apps in the Start Menu", flush=True)
+
+
+def launch(target):
+    """Opens an app, a link or a folder. Returns True if it worked."""
+    try:
+        if target.lower().startswith("shell:"):
+            subprocess.Popen(["explorer.exe", target])
+            return True
+        os.startfile(target)
+        return True
+    except OSError:
+        pass
+    path = shutil.which(target)
+    if path:
+        try:
+            os.startfile(path)
+            return True
+        except OSError:
+            pass
+    return False
+
+
+def find_target(spoken):
+    """Finds what you asked for. Returns (kind, name, target) or None."""
+    key = squash(spoken)
+    if len(key) < 3:
+        return None
+    for name, target in APPS.items():
+        if squash(name) == key:
+            return ("app", name, target)
+    for name, url in SITES.items():
+        if squash(name) == key:
+            return ("site", name, url)
+    for name, shell in FOLDERS.items():
+        if key == squash(name) or key + "s" == squash(name):
+            return ("folder", name, shell)
+
+    menu = {squash(n): n for n in APP_INDEX}
+    if key in menu:
+        n = menu[key]
+        return ("app", n, APP_INDEX[n])
+    hits = [s for s in menu if key in s]
+    if hits and len(key) >= 4:
+        n = menu[min(hits, key=len)]
+        return ("app", n, APP_INDEX[n])
+
+    names = list(menu.keys()) + [squash(n) for n in APPS] + [squash(n) for n in SITES]
+    close = difflib.get_close_matches(key, names, n=1, cutoff=0.78)
+    if close and close[0] != key:
+        return find_target(close[0])
+    return None
+
+
+def open_things(words):
+    verb = lead_verb(words)
+    rest = words[words.index(verb) + 1:]
+    spoken = " ".join(w for w in rest if w not in FILLER_WORDS)
+    if not spoken:
+        return "What should I open?"
+    found = find_target(spoken)
+    if not found:
+        return "Sorry, I could not find " + spoken + " on this laptop."
+    kind, name, target = found
+    shown = name.title()
+    try:
+        if kind == "site":
+            webbrowser.open(target)
+        elif kind == "folder":
+            subprocess.Popen(["explorer.exe", target])
+        elif not launch(target):
+            key = squash(name)
+            alt = next((p for n, p in APP_INDEX.items() if key in squash(n)), None)
+            if not (alt and launch(alt)):
+                return "I could not open " + shown + ". It may not be installed."
+        return "Opening " + shown
+    except Exception as e:
+        print("Open problem:", e, flush=True)
+        return "Sorry, I could not open " + shown + "."
+
+
 def handle(command):
     """Returns 'ok', 'sleep' or 'quit'."""
     global pending
@@ -1097,6 +1284,8 @@ def handle(command):
         speak(youtube_command(command))
     elif (has_word(command, NEWS_WORDS) and len(words) <= 10) or topic_news:
         speak(read_headlines(command))
+    elif lead_verb(words) in OPEN_VERBS:
+        speak(open_things(words))
     elif has_word(command, SEARCH_TRIGGERS):
         speak(ask_with_search(command))
     elif lead_verb(words) in ACTION_WORDS:
@@ -1173,6 +1362,7 @@ def engine_main():
         with sr.Microphone() as source:   # the microphone stays open all the time
             mic_source = source
             threading.Thread(target=preload_voice, daemon=True).start()
+            threading.Thread(target=load_apps, daemon=True).start()
             speak(random.choice(STARTUP_PHRASES), show=False)
             flush(source)
             running = True
