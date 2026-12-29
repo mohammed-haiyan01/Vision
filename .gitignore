@@ -3,3 +3,4 @@ venv/
 __pycache__/
 vision.log
 vision_pos.json
+voice_cache/
